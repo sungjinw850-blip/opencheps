@@ -1,3 +1,4 @@
+
 name: Android CI
 
 on:
@@ -26,13 +27,14 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+          cache-disabled: true
 
-      - name: Generate Gradle wrapper
-        run: |
-          gradle wrapper --gradle-version 8.7 --distribution-type bin
-          chmod +x gradlew
+      - name: Verify Gradle version
+        run: gradle --version
 
       - name: Cache Stockfish 18 binaries
         id: sfcache
@@ -41,13 +43,13 @@ jobs:
           path: sf-cache
           key: stockfish-${{ env.SF18_TAG }}-v3
 
-      - name: Download Stockfish 18 (arm64-v8a + armv7-neon)
+      - name: Download Stockfish 18
         if: steps.sfcache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           mkdir -p sf-cache
-          curl -fL -o sf-cache/arm64.tar https://github.com/official-stockfish/Stockfish/releases/download/${{ env.SF18_TAG }}/stockfish-android-armv8.tar
-          curl -fL -o sf-cache/armv7.tar https://github.com/official-stockfish/Stockfish/releases/download/${{ env.SF18_TAG }}/stockfish-android-armv7-neon.tar
+          curl -fL --retry 3 -o sf-cache/arm64.tar https://github.com/official-stockfish/Stockfish/releases/download/${{ env.SF18_TAG }}/stockfish-android-armv8.tar
+          curl -fL --retry 3 -o sf-cache/armv7.tar https://github.com/official-stockfish/Stockfish/releases/download/${{ env.SF18_TAG }}/stockfish-android-armv7-neon.tar
           cd sf-cache
           tar xf arm64.tar
           tar xf armv7.tar
@@ -63,7 +65,7 @@ jobs:
           echo "${SF18_ARM64_SHA}  libstockfish-arm64.so" | sha256sum -c -
           echo "${SF18_ARMV7_SHA}  libstockfish-armv7.so" | sha256sum -c -
 
-      - name: Install Stockfish 18 into jniLibs
+      - name: Install Stockfish into jniLibs
         run: |
           mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a
           cp sf-cache/libstockfish-arm64.so app/src/main/jniLibs/arm64-v8a/libstockfish.so
@@ -71,7 +73,8 @@ jobs:
           ls -la app/src/main/jniLibs/*/
 
       - name: Build debug APK splits
-        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+        run: |
+          gradle :app:assembleDebug --no-daemon --stacktrace --refresh-dependencies
 
       - name: List APKs
         run: find app/build/outputs/apk -name '*.apk' -exec ls -lh {} \;
