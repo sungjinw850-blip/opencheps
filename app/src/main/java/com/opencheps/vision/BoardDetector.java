@@ -25,11 +25,12 @@ public class BoardDetector {
         long t0 = System.nanoTime();
 
         int W0 = src.getWidth(), H0 = src.getHeight();
-        float scale = (float) WORK_MAX_EDGE / Math.max(W0, H0);
-        int W = Math.max(64, Math.round(W0 * scale));
-        int H = Math.max(64, Math.round(H0 * scale));
+        float scale = Math.min(1f, (float) WORK_MAX_EDGE / Math.max(W0, H0));
+        int W = Math.max(1, Math.round(W0 * scale));
+        int H = Math.max(1, Math.round(H0 * scale));
+        if (Math.min(W, H) < 40) return null;
 
-        Bitmap work = (scale < 0.999f)
+        Bitmap work = (W != W0 || H != H0)
                 ? Bitmap.createScaledBitmap(src, W, H, true)
                 : src;
 
@@ -57,25 +58,24 @@ public class BoardDetector {
             }
         }
 
-        int minSide = Math.max(80, Math.min(W, H) / 3);
-        int maxSide = (int) (Math.min(W, H) * 0.98);
+        int maxSide = Math.min(W, H);
+        int minSide = Math.min(maxSide, Math.max(40, maxSide / 3));
 
         Candidate best = null;
 
         int sizeStep = Math.max(4, (maxSide - minSide) / 24);
-        for (int s = minSide; s <= maxSide; s += sizeStep) {
-            int cell = s / 8;
-            if (cell < 5) continue;
-            int corrected = cell * 8;
-            int posStep = Math.max(3, cell / 2);
-            for (int y = 0; y + corrected < H; y += posStep) {
-                for (int x = 0; x + corrected < W; x += posStep) {
-                    double score = checkerScore(ii, Wp, x, y, cell);
-                    if (best == null || score > best.score) {
-                        best = new Candidate(x, y, corrected, cell, score);
-                    }
+        for (int s = minSide; ; s = Math.min(maxSide, s + sizeStep)) {
+            int cell = s / 8, posStep = Math.max(3, cell / 2);
+            for (int y = 0; ; y = Math.min(H - s, y + posStep)) {
+                for (int x = 0; ; x = Math.min(W - s, x + posStep)) {
+                    double score = checkerScore(ii, Wp, x, y, s);
+                    if (best == null || score > best.score)
+                        best = new Candidate(x, y, s, cell, score);
+                    if (x == W - s) break;
                 }
+                if (y == H - s) break;
             }
+            if (s == maxSide) break;
         }
 
         if (best == null) return null;
@@ -89,69 +89,60 @@ public class BoardDetector {
 
         if (refined.score < ACCEPT_THRESHOLD) return null;
 
-        int left = Math.round(refined.x / scale);
-        int top  = Math.round(refined.y / scale);
-        int side = Math.round(refined.side / scale);
-        return new Board(left, top, side, refined.score);
+        int left = Math.round(refined.x * (float) W0 / W);
+        int top = Math.round(refined.y * (float) H0 / H);
+        int side = Math.min(Math.min(W0 - left, H0 - top),
+                Math.round(refined.side * (float) W0 / W));
+        return side >= 64 ? new Board(left, top, side, refined.score) : null;
     }
 
     private static Candidate refine(long[] ii, int Wp, int W, int H, Candidate c) {
         Candidate best = c;
-        int cell = c.cell;
-        for (int dy = -cell; dy <= cell; dy += 2) {
-            for (int dx = -cell; dx <= cell; dx += 2) {
-                int x = c.x + dx, y = c.y + dy;
-                if (x < 0 || y < 0 || x + c.side >= W || y + c.side >= H) continue;
-                double sc = checkerScore(ii, Wp, x, y, cell);
-                if (sc > best.score) best = new Candidate(x, y, c.side, cell, sc);
+        int radius = Math.max(3, c.cell / 2);
+        // First refine position; then refine the size without rounding to eight pixels.
+        for (int pass = 0; pass < 2; pass++) {
+            Candidate seed = best;
+            for (int dy = -radius; dy <= radius; dy++) {
+                for (int dx = -radius; dx <= radius; dx++) {
+                    int x = seed.x + dx, y = seed.y + dy;
+                    if (x < 0 || y < 0 || x + seed.side > W || y + seed.side > H) continue;
+                    double score = checkerScore(ii, Wp, x, y, seed.side);
+                    if (score > best.score) best = new Candidate(x, y, seed.side, seed.cell, score);
+                }
             }
-        }
-        for (int ds = -cell / 4; ds <= cell / 4; ds += 2) {
-            int newCell = cell + ds / 8;
-            if (newCell < 5) continue;
-            int newSide = newCell * 8;
-            int x = best.x, y = best.y;
-            if (x + newSide >= W || y + newSide >= H) continue;
-            double sc = checkerScore(ii, Wp, x, y, newCell);
-            if (sc > best.score) best = new Candidate(x, y, newSide, newCell, sc);
+            seed = best;
+            for (int s = Math.max(40, seed.side - radius); s <= Math.min(Math.min(W, H), seed.side + radius); s++) {
+                int x = Math.min(seed.x, W - s), y = Math.min(seed.y, H - s);
+                double score = checkerScore(ii, Wp, x, y, s);
+                if (score > best.score) best = new Candidate(x, y, s, s / 8, score);
+            }
         }
         return best;
     }
 
-    private static double checkerScore(long[] ii, int Wp, int x0, int y0, int cell) {
-        int samp = Math.max(2, cell / 5);
-        int inset = Math.max(2, cell / 6);
-
-        double[] light = new double[32];
-        double[] dark  = new double[32];
+    private static double checkerScore(long[] ii, int Wp, int x0, int y0, int side) {
+        double[] light = new double[32], dark = new double[32], corners = new double[4];
         int li = 0, di = 0;
-
-        double[] corners = new double[4];
-
         for (int r = 0; r < 8; r++) {
+            int cy = y0 + Math.round(r * side / 8f);
+            int h = y0 + Math.round((r + 1) * side / 8f) - cy;
             for (int f = 0; f < 8; f++) {
-                int cx = x0 + f * cell;
-                int cy = y0 + r * cell;
-
-                corners[0] = boxMean(ii, Wp, cx + inset,                cy + inset,                samp);
-                corners[1] = boxMean(ii, Wp, cx + cell - inset - samp,  cy + inset,                samp);
-                corners[2] = boxMean(ii, Wp, cx + inset,                cy + cell - inset - samp,  samp);
-                corners[3] = boxMean(ii, Wp, cx + cell - inset - samp,  cy + cell - inset - samp,  samp);
-
+                int cx = x0 + Math.round(f * side / 8f);
+                int w = x0 + Math.round((f + 1) * side / 8f) - cx;
+                int cell = Math.min(w, h);
+                int samp = Math.max(1, cell / 5), inset = Math.max(1, cell / 6);
+                corners[0] = boxMean(ii, Wp, cx + inset, cy + inset, samp);
+                corners[1] = boxMean(ii, Wp, cx + w - inset - samp, cy + inset, samp);
+                corners[2] = boxMean(ii, Wp, cx + inset, cy + h - inset - samp, samp);
+                corners[3] = boxMean(ii, Wp, cx + w - inset - samp, cy + h - inset - samp, samp);
                 sort4(corners);
-                double median = (corners[1] + corners[2]) * 0.5;
-
-                if (((r + f) & 1) == 0) light[li++] = median;
-                else                    dark[di++]  = median;
+                double m = (corners[1] + corners[2]) * 0.5;
+                if (((r + f) & 1) == 0) light[li++] = m; else dark[di++] = m;
             }
         }
-
         double meanL = mean(light), meanD = mean(dark);
-        double sigmaL = std(light, meanL), sigmaD = std(dark, meanD);
-
         double sep = Math.abs(meanL - meanD);
-        double noiseFloor = 4.0;
-        return sep * sep / (noiseFloor + sigmaL + sigmaD);
+        return sep * sep / (4.0 + std(light, meanL) + std(dark, meanD));
     }
 
     private static void sort4(double[] a) {

@@ -37,35 +37,30 @@ public class PieceClassifier {
     public Side bootstrapSide() { return bootstrapSide; }
 
     public synchronized boolean tryBootstrap(Bitmap bmp, BoardDetector.Board board) {
+        return tryBootstrap(bmp, board, null);
+    }
+
+    public synchronized boolean tryBootstrap(Bitmap bmp, BoardDetector.Board board, Side selectedSide) {
         if (board == null) return false;
         SquareSampler.Sample[] samples = sampleAll(bmp, board);
         if (samples == null) return false;
 
-        float maxEmptyEdge = 0;
-        int emptyCount = 0;
-        for (int r = 2; r <= 5; r++) for (int f = 0; f < 8; f++) {
+        float[] empty = new float[32], occupied = new float[32];
+        int eN = 0, oN = 0;
+        for (int r = 0; r < 8; r++) for (int f = 0; f < 8; f++) {
             float e = samples[r * 8 + f].edgeEnergy;
-            if (e > maxEmptyEdge) maxEmptyEdge = e;
-            emptyCount++;
+            if (r >= 2 && r <= 5) empty[eN++] = e; else occupied[oN++] = e;
         }
-
-        float minOccupiedEdge = Float.MAX_VALUE;
-        int occCount = 0;
-        for (int r = 0; r < 8; r++) {
-            if (r >= 2 && r <= 5) continue;
-            for (int f = 0; f < 8; f++) {
-                float e = samples[r * 8 + f].edgeEnergy;
-                if (e < minOccupiedEdge) minOccupiedEdge = e;
-                occCount++;
-            }
-        }
-
-        if (minOccupiedEdge < maxEmptyEdge * 1.5f) {
-            Log.i(TAG, "bootstrap reject: minOccupied=" + minOccupiedEdge
-                    + " maxEmpty=" + maxEmptyEdge);
+        java.util.Arrays.sort(empty);
+        java.util.Arrays.sort(occupied);
+        float maxEmptyEdge = empty[29];
+        float minOccupiedEdge = occupied[0];
+        float emptyMedian = (empty[15] + empty[16]) / 2f;
+        float occupiedMedian = (occupied[15] + occupied[16]) / 2f;
+        if (minOccupiedEdge <= maxEmptyEdge || occupiedMedian < Math.max(0.008f, emptyMedian * 1.4f)) {
+            Log.i(TAG, "bootstrap reject: insufficient separation of empty and occupied squares");
             return false;
         }
-
         emptyEdgeMax = maxEmptyEdge;
         occupiedEdgeMin = minOccupiedEdge;
         pieceColorThreshold = (maxEmptyEdge + minOccupiedEdge) * 0.5f;
@@ -85,7 +80,7 @@ public class PieceClassifier {
         if (topN == 0 || botN == 0) return false;
         float topAvg = topLumSum / topN;
         float botAvg = botLumSum / botN;
-        Side side = botAvg > topAvg ? Side.WHITE : Side.BLACK;
+        Side side = selectedSide != null ? selectedSide : (botAvg > topAvg ? Side.WHITE : Side.BLACK);
 
         char[] map = side == Side.WHITE ? START_WHITE_POV : flipLabels(START_WHITE_POV);
         templates = samples;
@@ -166,7 +161,8 @@ public class PieceClassifier {
     }
 
     private SquareSampler.Sample[] sampleAll(Bitmap bmp, BoardDetector.Board board) {
-        if (board.square < 8) return null;
+        if (bmp == null || board == null || board.square < 8 || board.left < 0 || board.top < 0
+                || board.left + board.side > bmp.getWidth() || board.top + board.side > bmp.getHeight()) return null;
         int rad = Math.max(4, (int) (board.square * 0.32f));
         SquareSampler.Sample[] samples = new SquareSampler.Sample[64];
         for (int r = 0; r < 8; r++) {

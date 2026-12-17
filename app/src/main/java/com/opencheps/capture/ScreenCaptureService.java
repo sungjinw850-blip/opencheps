@@ -74,6 +74,8 @@ public class ScreenCaptureService extends Service {
     private float capToScreenX = 1f, capToScreenY = 1f;
     private volatile boolean busy = false;
     private volatile boolean paused = false;
+    private volatile boolean scanEditing = false;
+    private Rect manualScanArea;
 
     private Side userSide = Side.WHITE;
 
@@ -163,10 +165,33 @@ public class ScreenCaptureService extends Service {
                     }
                     @Override public void onStop() { stopSelf(); }
                     @Override public void onRecalibrate() {
-                        classifier.reset();
-                        resetGameState();
-                        OverlayService.clearAll();
-                        panelStatus("Recalibrating · show starting position");
+                        if (worker != null) worker.post(() -> {
+                            classifier.reset();
+                            resetGameState();
+                            OverlayService.clearAll();
+                            panelStatus("Recalibrating · show starting position");
+                        });
+                    }
+                    @Override public void onScanEditing(boolean editing) {
+                        if (editing) {
+                            scanEditing = true;
+                            OverlayService.clearAll();
+                        } else if (worker != null) {
+                            worker.postDelayed(() -> { drainReader(); scanEditing = false; }, 250);
+                        }
+                    }
+                    @Override public void onScanArea(Rect bounds) {
+                        Rect copy = bounds == null ? null : new Rect(bounds);
+                        if (worker != null) worker.post(() -> {
+                            manualScanArea = copy;
+                            classifier.reset();
+                            resetGameState();
+                            lastKnownBoard = null;
+                            lostBoardCount = 0;
+                            OverlayService.clearAll();
+                            panelStatus(copy == null ? "Auto detection · show starting position"
+                                    : "Scan area set · show starting position");
+                        });
                     }
                     @Override public void onSideChange(Side newSide) {
                         userSide = newSide;
@@ -201,7 +226,7 @@ public class ScreenCaptureService extends Service {
 
     private final Runnable sampleLoop = new Runnable() {
         @Override public void run() {
-            try { if (!paused) sampleOnce(); else drainReader(); }
+            try { if (!paused && !scanEditing) sampleOnce(); else drainReader(); }
             catch (Throwable t) { Log.e(TAG, "sample error", t); }
             if (worker != null) worker.postDelayed(this, SAMPLE_PERIOD_MS);
         }
@@ -219,7 +244,7 @@ public class ScreenCaptureService extends Service {
     }
 
     private void sampleOnce() {
-        if (busy || reader == null) return;
+        if (busy || reader == null || scanEditing) return;
         Image img;
         try { img = reader.acquireLatestImage(); }
         catch (Exception e) { return; }
@@ -231,7 +256,10 @@ public class ScreenCaptureService extends Service {
             img.close();
             img = null;
 
-            BoardDetector.Board board = BoardDetector.locate(bmp);
+            if (scanEditing) return;
+            BoardDetector.Board board = manualScanArea == null
+                    ? BoardDetector.locate(bmp) : manualBoard(bmp);
+            if (scanEditing) return;
 
             if (board == null) {
                 lostBoardCount++;
@@ -247,6 +275,8 @@ public class ScreenCaptureService extends Service {
             lastKnownBoard = board;
             Rect screenBounds = boardBoundsOnScreen(board);
             OverlayService.setBoardBounds(screenBounds);
+            FloatingPanel p = OverlayService.panel();
+            if (p != null) p.setDetectedScanArea(screenBounds);
 
             if (!engineReady) {
                 panelStatus("Board found · waiting for engine");
@@ -254,7 +284,7 @@ public class ScreenCaptureService extends Service {
             }
 
             if (!classifier.isTrained()) {
-                boolean ok = classifier.tryBootstrap(bmp, board);
+                boolean ok = classifier.tryBootstrap(bmp, board, userSide);
                 if (!ok) {
                     panelStatus("Show STARTING position to calibrate");
                     OverlayService.setBoardFrameColor(0x66FFB300);
@@ -406,7 +436,7 @@ public class ScreenCaptureService extends Service {
             if (pvs.isEmpty()) { panelStatus("No legal move"); return; }
             currentArrows = buildArrows(pvs, board);
             lastDisplayedArrowFen = fen;
-            OverlayService.pushArrows(currentArrows, boardBoundsOnScreen(board));
+            if (!scanEditing) OverlayService.pushArrows(currentArrows, boardBoundsOnScreen(board));
             StockfishEngine.Pv best = pvs.get(0);
             String evalStr = best.mate
                     ? "M" + Math.abs(plyToMate(best.cp))
@@ -422,7 +452,7 @@ public class ScreenCaptureService extends Service {
     private void repushCurrentArrows(BoardDetector.Board board) {
         if (currentArrows == null || currentArrows.isEmpty()) return;
         List<ArrowOverlayView.Arrow> rebuilt = rebuildArrowsForNewBounds(board);
-        OverlayService.pushArrows(rebuilt, boardBoundsOnScreen(board));
+        if (!scanEditing) OverlayService.pushArrows(rebuilt, boardBoundsOnScreen(board));
     }
 
     private List<ArrowOverlayView.Arrow> rebuildArrowsForNewBounds(BoardDetector.Board board) {
@@ -525,6 +555,17 @@ public class ScreenCaptureService extends Service {
         if (uci == null || uci.length() < 4) return uci == null ? "?" : uci;
         return uci.substring(0, 2) + "→" + uci.substring(2, 4)
                 + (uci.length() > 4 ? "=" + Character.toUpperCase(uci.charAt(4)) : "");
+    }
+
+    private BoardDetector.Board manualBoard(Bitmap bmp) {
+        Rect r = manualScanArea;
+        if (r == null) return null;
+        int l = Math.round(r.left / capToScreenX), t = Math.round(r.top / capToScreenY);
+        int w = Math.round(r.width() / capToScreenX), h = Math.round(r.height() / capToScreenY);
+        int side = Math.min(w, h);
+        if (l < 0 || t < 0 || side < 64 || l + side > bmp.getWidth()
+                || t + side > bmp.getHeight()) return null;
+        return new BoardDetector.Board(l, t, side, 0);
     }
 
     private Rect boardBoundsOnScreen(BoardDetector.Board board) {
